@@ -1,7 +1,8 @@
-name: Check N1 package set
+name: Check firmware package set
 
 # Muse 2026-11-28: quick gate (~15 min) that runs `make defconfig` on the ImmortalWrt master tree
-# with this repo's config and checks the package set (msd_lite in; udpxy and the Wi-Fi stack out).
+# with this repo's config and checks the package set.
+# 2026-11-29: runs for both devices (N1, Wyse 3040) with the shared application set applied.
 # Manual / hub dispatch only. The full build runs the same check plus a rootfs check.
 on:
   workflow_dispatch:
@@ -9,8 +10,13 @@ on:
 jobs:
   check:
     runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        device: [n1, wyse3040]
     env:
       BR: immortalwrt_master
+      DEVICE: ${{ matrix.device }}
     steps:
       - uses: actions/checkout@v6
 
@@ -31,10 +37,12 @@ jobs:
 
       - name: Apply config and defconfig
         run: |
-          cp -f config/$BR/config openwrt/.config
+          if [ "$DEVICE" = wyse3040 ]; then cp -f config/$BR/wyse3040.config openwrt/.config; else cp -f config/$BR/config openwrt/.config; fi
+          bash .github/muse/apply_packages.sh config/shared/packages.list openwrt/.config
           cd openwrt
-          bash ../config/$BR/diy-part2.sh "10.0.0.1" "false"
+          bash ../config/$BR/diy-part2.sh "10.0.0.253" "false"
           make defconfig >/dev/null
+          grep -E '^CONFIG_TARGET_(x86|armsr)=|^CONFIG_TARGET_SERIAL=|^CONFIG_GRUB_EFI_IMAGES=|^CONFIG_TARGET_ROOTFS_PARTSIZE=' .config || true
 
       - name: Package-set check
-        run: bash .github/muse/n1_check.sh config openwrt/.config
+        run: bash .github/muse/n1_check.sh config openwrt/.config "$DEVICE"

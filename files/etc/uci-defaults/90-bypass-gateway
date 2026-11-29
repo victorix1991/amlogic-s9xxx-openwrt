@@ -1,0 +1,24 @@
+#!/bin/sh
+# First-boot defaults for a bypass (side) gateway on the 10.0.0.0/24 LAN.
+# Static LAN IP 10.0.0.253/24, gateway and DNS 10.0.0.1 (main router), no DHCP/RA on LAN.
+# Default login: root / password (change it after the first login).
+
+uci -q batch <<'EOF'
+set network.lan.proto='static'
+set network.lan.ipaddr='10.0.0.253'
+set network.lan.netmask='255.255.255.0'
+set network.lan.gateway='10.0.0.1'
+delete network.lan.dns
+add_list network.lan.dns='10.0.0.1'
+delete network.lan.ip6assign
+commit network
+set dhcp.lan.ignore='1'
+set dhcp.lan.dhcpv6='disabled'
+set dhcp.lan.ra='disabled'
+delete dhcp.lan.ndp
+commit dhcp
+EOF
+
+printf 'password\npassword\n' | passwd root >/dev/null 2>&1
+
+exit 0

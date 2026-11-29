@@ -1,0 +1,77 @@
+# Shared application set, applied to every image (Phicomm N1 and Dell Wyse 3040).
+# One package per line; blank lines and comments are ignored.
+# Hardware-specific packages (kernel modules, NIC drivers, board tools) stay in each device config:
+#   N1:        config/immortalwrt_master/config
+#   Wyse 3040: config/immortalwrt_master/wyse3040.config
+
+# LuCI
+luci
+luci-compat
+luci-i18n-base-zh-cn
+luci-app-firewall
+luci-i18n-firewall-zh-cn
+luci-app-package-manager
+luci-i18n-package-manager-zh-cn
+luci-theme-bootstrap
+luci-theme-material
+
+# Proxy
+sing-box
+luci-app-homeproxy
+luci-i18n-homeproxy-zh-cn
+kmod-tun
+kmod-nft-tproxy
+kmod-inet-diag
+dnsmasq-full
+
+# Cloudflare Tunnel
+cloudflared
+luci-app-cloudflared
+luci-i18n-cloudflared-zh-cn
+
+# Containers
+podman
+
+# File listing and downloads
+openlist
+luci-app-openlist
+luci-i18n-openlist-zh-cn
+aria2
+ariang
+luci-app-aria2
+luci-i18n-aria2-zh-cn
+
+# Storage
+luci-app-diskman
+luci-i18n-diskman-zh-cn
+block-mount
+e2fsprogs
+ntfs3-mount
+kmod-fs-ext4
+kmod-fs-exfat
+kmod-fs-ntfs3
+kmod-fs-vfat
+kmod-fs-btrfs
+kmod-fs-xfs
+kmod-usb-storage
+kmod-usb-storage-extras
+fdisk
+cfdisk
+lsblk
+parted
+
+# IPTV multicast to unicast (installed, disabled by default)
+msd_lite
+luci-app-msd_lite
+luci-i18n-msd_lite-zh-cn
+
+# Tools
+ttyd
+luci-app-ttyd
+luci-i18n-ttyd-zh-cn
+bash
+curl
+nano
+vim
+ip-full
+iperf3

@@ -10,6 +10,15 @@ on:
   # schedule removed 2026-11-23: GitHub schedule never fired here; the status hub dispatches this (workflow_dispatch)
   workflow_dispatch:
     inputs:
+      device:
+        description: "Select device (N1 = s905d via ophub packaging, Wyse 3040 = x86_64 UEFI)"
+        required: false
+        default: "all"
+        type: choice
+        options:
+          - all
+          - n1
+          - wyse3040
       source_branch:
         description: "Select the source branch"
         required: false
@@ -326,7 +335,7 @@ on:
       openwrt_ip:
         description: "Set OpenWrt default IP address."
         required: false
-        default: "10.0.0.1"
+        default: "10.0.0.253"
       use_ccache:
         description: "Auto use ccache."
         required: false
@@ -363,11 +372,22 @@ jobs:
       - name: Set build matrix based on source_branch input
         id: set-matrix
         run: |
-          if [[ "${{ inputs.source_branch }}" == "all" ]]; then
-            MATRIX='{"include":[{"branch":"openwrt_main"},{"branch":"lede_master"},{"branch":"immortalwrt_master"}]}'
-          else
-            MATRIX='{"include":[{"branch":"${{ inputs.source_branch }}"}]}'
+          DEV="${{ inputs.device }}"; DEV="${DEV:-all}"
+          SB="${{ inputs.source_branch }}"; SB="${SB:-immortalwrt_master}"
+          items=()
+          if [[ "${DEV}" == "all" || "${DEV}" == "n1" ]]; then
+            if [[ "${SB}" == "all" ]]; then
+              for b in openwrt_main lede_master immortalwrt_master; do items+=("{\"branch\":\"${b}\",\"device\":\"n1\"}"); done
+            else
+              items+=("{\"branch\":\"${SB}\",\"device\":\"n1\"}")
+            fi
           fi
+          # Wyse 3040 is built from ImmortalWrt master only (seed config: config/immortalwrt_master/wyse3040.config)
+          if [[ "${DEV}" == "all" || "${DEV}" == "wyse3040" ]]; then
+            items+=('{"branch":"immortalwrt_master","device":"wyse3040"}')
+          fi
+          MATRIX="{\"include\":[$(IFS=,; echo "${items[*]}")]}"
+          echo "${MATRIX}"
           echo "matrix=${MATRIX}" >> "${GITHUB_OUTPUT}"
 
   build:
@@ -381,11 +401,12 @@ jobs:
       fail-fast: false
       matrix: ${{ fromJSON(needs.setup.outputs.matrix) }}
 
-    name: build-${{ matrix.branch }}
+    name: build-${{ matrix.branch }}-${{ matrix.device }}
 
     env:
       FEEDS_CONF: config/${{ matrix.branch }}/feeds.conf.default
-      CONFIG_FILE: config/${{ matrix.branch }}/config
+      CONFIG_FILE: ${{ matrix.device == 'wyse3040' && format('config/{0}/wyse3040.config', matrix.branch) || format('config/{0}/config', matrix.branch) }}
+      DEVICE: ${{ matrix.device }}
       DIY_P1_SH: config/${{ matrix.branch }}/diy-part1.sh
       DIY_P2_SH: config/${{ matrix.branch }}/diy-part2.sh
 
@@ -491,6 +512,8 @@ jobs:
         run: |
           [[ -d "files" ]] && mv -f files openwrt/files
           [[ -e "${CONFIG_FILE}" ]] && cp -f ${CONFIG_FILE} openwrt/.config
+          # Shared application set for every device (config/shared/packages.list)
+          bash .github/muse/apply_packages.sh config/shared/packages.list openwrt/.config
           chmod +x ${DIY_P2_SH}
           cd openwrt/
           ${{ github.workspace }}/${DIY_P2_SH} "${{ inputs.openwrt_ip }}" "${{ inputs.use_ccache }}"
@@ -501,7 +524,7 @@ jobs:
           cd openwrt/
           make defconfig
           # Muse 2026-11-28: package-set gate (msd_lite in; udpxy, Wi-Fi stack out). Fails before the long compile.
-          bash ${{ github.workspace }}/.github/muse/n1_check.sh config .config
+          bash ${{ github.workspace }}/.github/muse/n1_check.sh config .config "${DEVICE}"
           make download -j8
           find dl -size -1024c -exec ls -l {} \;
           find dl -size -1024c -exec rm -f {} \;
@@ -526,9 +549,9 @@ jobs:
         uses: actions/cache@v5
         with:
           path: /builder/openwrt/.ccache
-          key: openwrt-${{ env.REPO_NAME }}-${{ env.source_hash }}
+          key: ${{ matrix.device == 'wyse3040' && 'x86-' || '' }}openwrt-${{ env.REPO_NAME }}-${{ env.source_hash }}
           restore-keys: |
-            openwrt-${{ env.REPO_NAME }}-
+            ${{ matrix.device == 'wyse3040' && 'x86-' || '' }}openwrt-${{ env.REPO_NAME }}-
 
       - name: Compile the OpenWrt firmware
         id: compile
@@ -552,11 +575,25 @@ jobs:
           cd openwrt/
           [[ -d "output" ]] || mkdir output
           ls -alh bin/targets/*/*/* || true
-          cp -f bin/targets/*/*/*-generic-rootfs.tar.gz output/
-          cp -f .config output/config
-          ls -A | grep -vE '^(output|\.ccache)$' | xargs rm -rf || true
-          # Muse 2026-11-28: verify the built rootfs itself; on failure nothing is packaged or uploaded.
-          bash ${{ github.workspace }}/.github/muse/n1_check.sh rootfs output/*-generic-rootfs.tar.gz || exit 1
+          if [[ "${DEVICE}" == "wyse3040" ]]; then
+            kver="$(ls -d build_dir/target-*/linux-x86_64/linux-[0-9]* 2>/dev/null | head -1 | sed 's/.*linux-//')"
+            img="openwrt_immortalwrt_wyse3040_x86-64_k${kver:-x}_$(date +%Y.%m.%d).img.gz"
+            mkdir -p check output/wyse3040
+            cp -f bin/targets/x86/64/*-generic-rootfs.tar.gz check/
+            cp -f bin/targets/x86/64/*-generic-squashfs-combined-efi.img.gz "output/wyse3040/${img}"
+            cp -f .config output/wyse3040/wyse3040-config
+            (cd output/wyse3040 && sha256sum "${img}" > "${img}.sha256")
+            ls -A | grep -vE '^(output|check|\.ccache)$' | xargs rm -rf || true
+            # Muse 2026-11-29: same rootfs gate as N1; on failure nothing is uploaded.
+            bash ${{ github.workspace }}/.github/muse/n1_check.sh rootfs check/*-generic-rootfs.tar.gz wyse3040 || exit 1
+            rm -rf check
+          else
+            cp -f bin/targets/*/*/*-generic-rootfs.tar.gz output/
+            cp -f .config output/config
+            ls -A | grep -vE '^(output|\.ccache)$' | xargs rm -rf || true
+            # Muse 2026-11-28: verify the built rootfs itself; on failure nothing is packaged or uploaded.
+            bash ${{ github.workspace }}/.github/muse/n1_check.sh rootfs output/*-generic-rootfs.tar.gz n1 || exit 1
+          fi
 
           # Export build metadata
           df -hT ${PWD}
@@ -564,7 +601,7 @@ jobs:
 
       - name: Upload OpenWrt rootfs to Release
         uses: ophub/upload-to-releases@main
-        if: ${{ steps.clean.outputs.status == 'success' && !cancelled() }}
+        if: ${{ matrix.device == 'n1' && steps.clean.outputs.status == 'success' && !cancelled() }}
         with:
           tag: ${{ env.build_tag }}
           artifacts: openwrt/output/*
@@ -575,7 +612,7 @@ jobs:
           gh_token: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Package OpenWrt for target boards
-        if: ${{ steps.clean.outputs.status == 'success' && !cancelled() }}
+        if: ${{ matrix.device == 'n1' && steps.clean.outputs.status == 'success' && !cancelled() }}
         uses: ophub/amlogic-s9xxx-openwrt@main
         with:
           openwrt_path: openwrt/output/*rootfs.tar.gz
@@ -589,7 +626,7 @@ jobs:
 
       - name: Upload packaged OpenWrt to Release
         uses: ophub/upload-to-releases@main
-        if: ${{ env.PACKAGED_STATUS == 'success' && !cancelled() }}
+        if: ${{ matrix.device == 'n1' && env.PACKAGED_STATUS == 'success' && !cancelled() }}
         with:
           tag: ${{ env.build_tag }}
           artifacts: ${{ env.PACKAGED_OUTPUTPATH }}/*
@@ -599,31 +636,137 @@ jobs:
           make_latest: true
           gh_token: ${{ secrets.GITHUB_TOKEN }}
           body: |
-            ### Image
-            - Board: `s905d` (Phicomm N1)
+            ### Images
+            | Device | File | Install |
+            |---|---|---|
+            | Phicomm N1 (`s905d`) | `openwrt_immortalwrt_amlogic_s905d_*.img.gz` | Boot from USB, then System → Amlogic Service → Install OpenWrt |
+            | Dell Wyse 3040 (x86_64, UEFI) | `openwrt_immortalwrt_wyse3040_x86-64_*.img.gz` | Write to the internal eMMC (e.g. from a live USB with `dd`); disable Secure Boot |
             - Source: ImmortalWrt master
-            - Kernel: 6.12.y
-            - Default IP: `10.0.0.1`
+            ### Defaults (bypass gateway)
+            - LAN: static `10.0.0.253/24`, gateway and DNS `10.0.0.1`, DHCP off
             - Username: `root`
-            - Password: none
-            ### Packages
-            HomeProxy (sing-box), podman, cloudflared, msd_lite, luci-app-amlogic, diskman, ttyd, dnsmasq-full
-            ### Install to eMMC
-            - System → Amlogic Service → Install OpenWrt
+            - Password: `password`
+            ### Packages (same on both)
+            HomeProxy (sing-box), podman, cloudflared, OpenList, aria2 + AriaNg, msd_lite, diskman, ttyd, dnsmasq-full
 
-      # Muse 2026-11-23: report build result to the user's status hub (encrypted, AES-256-GCM, repo secret RK_GH).
-      # 2026-11-28: 与 bak / m 共用同一份 .github/muse/hub_report.js（SRC 默认 gh），不再在这里内联一份加密逻辑。
-      # Never fails the build; skipped silently when the secret is missing.
-      - name: Report result to status hub
+      - name: Upload Wyse 3040 image to Release
+        id: upwyse
+        uses: ophub/upload-to-releases@main
+        continue-on-error: true
+        if: ${{ matrix.device == 'wyse3040' && steps.clean.outputs.status == 'success' && !cancelled() }}
+        with:
+          tag: ${{ env.build_tag }}
+          artifacts: openwrt/output/wyse3040/*
+          allow_updates: true
+          remove_artifacts: false
+          replaces_artifacts: true
+          make_latest: true
+          gh_token: ${{ secrets.GITHUB_TOKEN }}
+          body: |
+            ### Images
+            | Device | File | Install |
+            |---|---|---|
+            | Phicomm N1 (`s905d`) | `openwrt_immortalwrt_amlogic_s905d_*.img.gz` | Boot from USB, then System → Amlogic Service → Install OpenWrt |
+            | Dell Wyse 3040 (x86_64, UEFI) | `openwrt_immortalwrt_wyse3040_x86-64_*.img.gz` | Write to the internal eMMC (e.g. from a live USB with `dd`); disable Secure Boot |
+            - Source: ImmortalWrt master
+            ### Defaults (bypass gateway)
+            - LAN: static `10.0.0.253/24`, gateway and DNS `10.0.0.1`, DHCP off
+            - Username: `root`
+            - Password: `password`
+            ### Packages (same on both)
+            HomeProxy (sing-box), podman, cloudflared, OpenList, aria2 + AriaNg, msd_lite, diskman, ttyd, dnsmasq-full
+
+      - name: Retry Wyse 3040 upload
+        id: upwyse2
+        if: ${{ matrix.device == 'wyse3040' && steps.upwyse.outcome == 'failure' && !cancelled() }}
+        run: sleep 90
+
+      - name: Upload Wyse 3040 image to Release (retry)
+        id: upwyse3
+        uses: ophub/upload-to-releases@main
+        if: ${{ matrix.device == 'wyse3040' && steps.upwyse.outcome == 'failure' && !cancelled() }}
+        with:
+          tag: ${{ env.build_tag }}
+          artifacts: openwrt/output/wyse3040/*
+          allow_updates: true
+          remove_artifacts: false
+          replaces_artifacts: true
+          make_latest: true
+          gh_token: ${{ secrets.GITHUB_TOKEN }}
+          body: |
+            ### Images
+            | Device | File | Install |
+            |---|---|---|
+            | Phicomm N1 (`s905d`) | `openwrt_immortalwrt_amlogic_s905d_*.img.gz` | Boot from USB, then System → Amlogic Service → Install OpenWrt |
+            | Dell Wyse 3040 (x86_64, UEFI) | `openwrt_immortalwrt_wyse3040_x86-64_*.img.gz` | Write to the internal eMMC (e.g. from a live USB with `dd`); disable Secure Boot |
+            - Source: ImmortalWrt master
+            ### Defaults (bypass gateway)
+            - LAN: static `10.0.0.253/24`, gateway and DNS `10.0.0.1`, DHCP off
+            - Username: `root`
+            - Password: `password`
+            ### Packages (same on both)
+            HomeProxy (sing-box), podman, cloudflared, OpenList, aria2 + AriaNg, msd_lite, diskman, ttyd, dnsmasq-full
+
+      # Muse 2026-11-29: each leg records its own result; the report job sends one combined report to the hub.
+      - name: Record leg result
         if: ${{ always() }}
         continue-on-error: true
         env:
-          RK: ${{ secrets.RK_GH }}
           JOB_STATUS: ${{ job.status }}
           PKG: ${{ env.PACKAGED_STATUS }}
+          UP1: ${{ steps.upwyse.outcome }}
+          UP3: ${{ steps.upwyse3.outcome }}
+          CLEAN: ${{ steps.clean.outputs.status }}
           BR: ${{ matrix.branch }}
-          TAG: ${{ env.build_tag }}
         run: |
+          R=fail
+          if [[ "${DEVICE}" == "wyse3040" ]]; then
+            [ "$JOB_STATUS" = success ] && [ "$CLEAN" = success ] && { [ "$UP1" = success ] || [ "$UP3" = success ]; } && R=ok
+          else
+            [ "$JOB_STATUS" = success ] && [ "$PKG" = success ] && R=ok
+          fi
+          echo "${DEVICE} ${R} ${BR} ${JOB_STATUS} ${N1CHECK:-check-not-run}" | tee "res-${DEVICE}-${BR}.txt"
+
+      - name: Upload leg result
+        if: ${{ always() }}
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: res-${{ matrix.device }}-${{ matrix.branch }}
+          path: res-*.txt
+          retention-days: 3
+
+  # Muse 2026-11-23: report build result to the user's status hub (encrypted, AES-256-GCM, repo secret RK_GH).
+  # 2026-11-28: shared .github/muse/hub_report.js. 2026-11-29: one combined report for all devices (hub job n1-build).
+  # Never fails the run; skipped silently when the secret is missing.
+  report:
+    needs: [setup, build]
+    if: ${{ always() }}
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          sparse-checkout: .github/muse
+      - uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          pattern: res-*
+          merge-multiple: true
+          path: res
+      - name: Report result to status hub
+        continue-on-error: true
+        env:
+          RK: ${{ secrets.RK_GH }}
+          BUILD: ${{ needs.build.result }}
+          MATRIX: ${{ needs.setup.outputs.matrix }}
+        run: |
+          want=$(echo "$MATRIX" | grep -o '"device"' | wc -l)
+          got=$(cat res/*.txt 2>/dev/null | wc -l)
+          cat res/*.txt 2>/dev/null || true
+          R=ok
+          [ "$BUILD" = success ] || R=fail
+          [ "$got" -ge "$want" ] || R=fail
+          grep -qs ' fail ' res/*.txt && R=fail
+          NOTE=$(cat res/*.txt 2>/dev/null | awk '{print $1"="$2}' | paste -sd' ')
           [ -n "$RK" ] || exit 0
-          R=ok; [ "$JOB_STATUS" = success ] && [ "$PKG" = success ] || R=fail
-          node .github/muse/hub_report.js n1-build "$R" "${BR:-} ${JOB_STATUS:-} pkg=${PKG:--} ${TAG:-} ${N1CHECK:-check-not-run}"
+          node .github/muse/hub_report.js n1-build "$R" "${NOTE:-no-result} build=${BUILD}"
